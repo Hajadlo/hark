@@ -1,12 +1,14 @@
 """Tests for voice_gateway with a fake recognizer and a fake chat server; no GPU, no models."""
 
 import json
+import logging
 import sqlite3
 import threading
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import voice_gateway as vg
 
@@ -91,6 +93,36 @@ def test_upload_cleanup_and_history(tmp_path):
     assert records[0]["device"] == "desktop" and records[1]["device"] == "unknown"
     assert records[0]["time"].endswith("Z")
     assert {p.name for p in tmp_path.iterdir()} <= {"glossary.txt", "history.sqlite3", "history.sqlite3-wal", "history.sqlite3-shm"}
+
+
+def test_history_delay_is_reported_separately_from_cleanup(tmp_path, monkeypatch, caplog):
+    tick = 0.0
+    add = vg.History.add
+    monkeypatch.setattr(vg, "time", SimpleNamespace(monotonic=lambda: tick))
+
+    def transcribe(data):
+        nonlocal tick
+        tick += 1
+        return "synthetic example", 2.5, None
+
+    def cleanup(raw, glossary):
+        nonlocal tick
+        tick += 2
+        return "Synthetic example.", "ok"
+
+    def save_history(history, record):
+        nonlocal tick
+        tick += 5
+        return add(history, record)
+
+    monkeypatch.setattr(vg.History, "add", save_history)
+    with caplog.at_level(logging.INFO):
+        with serving(vg.create_server(transcribe, TOKEN, tmp_path, cleanup, port=0)) as base:
+            status, body = upload(base, {"file": AUDIO})
+    assert status == 200 and json.loads(body)["text"] == "Synthetic example."
+    assert "2.5s audio: speech 1.00s, cleanup ok 2.00s" in caplog.messages
+    assert "dictation overhead: body 0.000s, parse 0.000s, queue 0.000s, history 5.000s, reply 0.000s" in caplog.messages
+    assert "Synthetic example." not in caplog.text
 
 
 @contextmanager

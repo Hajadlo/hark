@@ -1,119 +1,102 @@
-# hark
+# Hark
 
-**Self-hosted dictation for people who talk in two languages at once.**
-Speak on a laptop, desktop or phone, in English, Czech, or both in one
-sentence. Clean text lands at your cursor about half a second later.
+**Self-hosted dictation for English, Czech, and both in the same sentence.**
+Speak on a KDE desktop, laptop, or Android phone. A private GPU gateway
+transcribes the recording, cleans up the text, and sends it back to paste at
+the cursor. The gateway keeps a searchable text history and discards the audio.
 
 ```mermaid
 flowchart LR
-    L["Desktop / laptop<br/>hold or tap Ctrl+Space"] --> G
-    P["Phone<br/>keyboard mic button"] --> G
-    G["Gateway on your own GPU<br/>(private, over Tailscale)"] --> W["Whisper large-v3-turbo<br/>English + Czech"]
-    W --> Q["Qwen3 8B cleanup<br/>+ your glossary"]
+    L["KDE Plasma<br/>hold or tap Ctrl+Space"] --> G["Your GPU gateway<br/>over Tailscale"]
+    P["Android<br/>keyboard mic button"] --> G
+    G --> A["Parakeet Ultra<br/>speech recognition"]
+    A --> Q["Qwen3 8B<br/>cleanup with your glossary"]
     Q --> T["Text at the cursor"]
-    Q --> H[("Searchable history")]
-    H -. "Corrections → glossary" .-> W
+    Q --> H[(Searchable text history)]
+    H -. "Add corrections to the glossary" .-> Q
 ```
 
-## Why I built it
+## Dictate and teach Hark names
 
-Every app I tried broke on how I actually talk: English sentences full of
-Czech names, Czech sentences full of English dev slang (*mergni ten PR*,
-*pushni to na main*), and product names no general model knows.
+- **KDE Plasma Wayland.** Hold Ctrl+Space to talk or tap it to toggle.
+  Ctrl+Shift+Space returns raw text. In the tray, **Paste last dictation**
+  replays the last result, **Teach selected name** saves a highlighted
+  spelling, and **Edit glossary** opens the glossary in your browser.
+- **Android.** Choose Hark as the system voice input to use it from your
+  keyboard's mic button. A floating mic bubble is also available.
+- **Glossary.** Add a spelling on its own or include what Hark tends to hear,
+  for example `Kubernetes: cooper netties`. The **Corrections** page shows
+  recurring substitutions so you can add useful entries to the glossary.
+- **Cleanup.** The local model fixes punctuation, numbers, and filler while
+  preserving the spoken languages and hesitations that carry meaning, such as
+  *I think*. It uses your glossary. If the rewrite guard rejects a response,
+  Hark returns the raw transcript.
 
-| | Before | hark |
-|---|---|---|
-| **Desktop** | Handy with its English model: local, no history | same hotkeys, server-side, history |
-| **Laptop and phone** | nothing usable (the laptop has no GPU) | the same pipeline as the desktop |
-| **Mixed Czech + English** | English model writes Czech as gibberish | language detected per recording, never translated |
-| **Names and jargon** | no glossary, or one that gets ignored | glossary with "heard as" hints that grows from your own mistakes |
-| **Privacy** | cloud apps, or local to one machine | your GPU, your tailnet, **no audio ever stored** |
+## Current setup and measured latency
 
-## Picking the model: measured, not guessed
+My RX 6600 server uses **Parakeet Ultra Q8_0** with transcribe.cpp 0.5.2 on
+Vulkan and **Qwen3:8B** through Ollama. Speculative decoding speeds up cleanup
+by letting Qwen verify batches of proposed tokens. The GPU stays awake for one
+hour after its last activity so short pauses in dictation sessions avoid a
+wake-up. Both settings are optional. [Server setup and tuning](server/README.md#optional-latency-settings)
 
-I recorded my own mixed sentences and benchmarked 10 speech models on them.
-The chart shows the main ones. The score is
-weighted 60% English, 25% English with Czech names and 15% Czech with
-English terms. Lower is better:
+| Synthetic recording | Previous server median | With speculative cleanup |
+|---|---:|---:|
+| 27 s English with Czech names | 3.39 s | 1.88 s |
+| 53 s English with Czech names | 6.79 s | 2.97 s |
 
-<img alt="Word error rate by model: Whisper large-v3-turbo 6.2%, Whisper large-v3 6.4%, Parakeet v3 9.8%, Parakeet EN (Handy) 21.2%" src="docs/images/wer.svg" width="720">
+These tests used the same models, glossary, and gateway, with five runs per
+setting. They time local upload through the server response. All five outputs
+on each of these clips matched. A Czech-heavy test gained less speed and
+returned slightly different text. After applying the one-hour GPU setting,
+the 27-second clip took **1.89 s** at the median across five eight-second
+pauses, with identical output.
 
-| Model | Word error rate | Czech names spelled right in English sentences | Warm latency |
+<details>
+<summary>Earlier RTX 5080 speech-model benchmark</summary>
+
+This earlier accuracy test used recorded sentences weighted 60% English, 25%
+English with Czech names, and 15% Czech with English terms. Lower word error
+rate is better.
+
+<img alt="Word error rate by model: Whisper Turbo 6.2%, Whisper large-v3 6.4%, Parakeet v3 9.8%, Parakeet English 21.2%" src="docs/images/wer.svg" width="720">
+
+| Model | Word error rate | Correct Czech names in English sentences | Warm recognition |
 |---|---:|---:|---:|
-| Parakeet EN 0.6B (what Handy uses) | 21.2% | 2 of 13 | 0.04 s |
-| Parakeet v3 0.6B (multilingual) | 9.8% | 3 of 13 | 0.04 s |
-| Whisper large-v3 | 6.4% | 11 of 13 | 0.19 s |
-| **Whisper large-v3-turbo** | **6.2%** | **11 of 13** | **0.09 s** |
+| Parakeet English 0.6B | 21.2% | 2/13 | 0.04 s |
+| Parakeet v3 0.6B | 9.8% | 3/13 | 0.04 s |
+| Whisper large-v3 | 6.4% | 11/13 | 0.19 s |
+| Whisper large-v3-turbo | 6.2% | 11/13 | 0.09 s |
 
-Turbo is as accurate as the full large-v3 model at half the latency. With
-cleanup, a sentence takes about **0.4 s** end to end on an RTX 5080.
+This benchmark predates the Parakeet Ultra setup and measures speech
+recognition alone. [Benchmark harness](server/bench/README.md)
 
-## What's special
-
-- **Two languages, one sentence.** Whisper detects English or Czech for each
-  recording. If it guesses a third language, the gateway decodes again
-  restricted to the two you allow. When the guess is Czech, it also tries
-  English and keeps whichever decode is more confident.
-- **A glossary that learns.** Write `Kubernetes: cooper netties` and both the
-  speech model and the cleanup model learn what that sound means. The
-  **Corrections** page mines your history for repeated fixes, and one click
-  adds them to the glossary.
-- **Cleanup that doesn't overreach.** A local Qwen3 8B fixes punctuation,
-  numbers and filler words, with reasoning off (about 0.3 s). It never
-  translates, keeps hedges like *"I think"*, keeps Czech-English hybrids like
-  *mergni* as spoken, and restores missing Czech diacritics. If an answer
-  drifts too far from what you said, the gateway returns the raw transcript.
-  The transcript is wrapped so the model can't mistake "what's the capital of
-  France?" for a question meant for it.
-- **One key, every device.** On KDE Wayland, tap Ctrl+Space to toggle or hold
-  it to talk; Ctrl+Shift+Space gives raw text. The text is pasted at the
-  cursor and your clipboard is restored afterwards. On Android, the keyboard's
-  own mic button routes to hark, with an optional floating mic bubble.
-- **Any client works.** The gateway speaks OpenAI's
-  `/v1/audio/transcriptions`. The `model` field picks a mode (`clean`, `raw`
-  or your own prompt in `modes.toml`).
+</details>
 
 ## History and corrections
 
-Every dictation is saved as text only (SQLite full-text search), with the raw
-transcript next to the cleaned one.
+The gateway stores the raw and cleaned text in SQLite with full-text search.
+The history, corrections, and glossary pages use the configured Tailscale
+owner login.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/images/history-light.png">
-  <img alt="History page: searchable dictations from desktop, laptop and phone, including mixed Czech and English" src="docs/images/history-dark.png" width="720">
+  <img alt="Searchable dictation history on desktop, laptop and phone" src="docs/images/history-dark.png" width="720">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/images/corrections-light.png">
-  <img alt="Corrections page: heard → written substitutions with counts and a one-click Add to glossary" src="docs/images/corrections-dark.png" width="720">
+  <img alt="Repeated corrections with an Add to glossary action" src="docs/images/corrections-dark.png" width="720">
 </picture>
-
-## What's inside
-
-| Part | Stack | Docs |
-|---|---|---|
-| `server/` | Python (stdlib HTTP), [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) on Vulkan (NVIDIA or AMD), Ollama, SQLite FTS5 | [server/README.md](server/README.md) |
-| `linux/` | Rust: KDE global shortcuts, PipeWire capture, paste at the cursor, recording overlay | [linux/README.md](linux/README.md) |
-| `android/` | Kotlin, no native code: system voice input, optional mic bubble | [docs/android.md](docs/android.md) |
-| `docs/api.md` | the HTTP contract between them | [docs/api.md](docs/api.md) |
-| `server/bench/` | the speech-model benchmark above | [server/bench/README.md](server/bench/README.md) |
 
 ## Run it
 
-1. **Server:** on a machine with a GPU, install Ollama (`ollama pull qwen3:8b`)
-   and download a GGUF from `handy-computer/whisper-large-v3-turbo-gguf`. Then
-   follow [server/README.md](server/README.md) and expose port 8766 with
-   `tailscale serve`.
-2. **Clients:** build the Linux client or the Android app, then set the URL
-   and the token from the server's `api-token` file.
+| Component | Setup |
+|---|---|
+| GPU gateway | Install Ollama and pull `qwen3:8b`. Follow the [server guide](server/README.md#install) for Parakeet Ultra and Tailscale Serve. |
+| KDE client | Build the Rust client and configure the gateway URL and token. [Linux guide](linux/README.md) |
+| Android client | Build the Kotlin app and set the gateway URL and token. [Android guide](docs/android.md) |
+| Other clients | Use `POST /v1/audio/transcriptions`. The `model` field selects `clean`, `raw`, or a custom mode. [API reference](docs/api.md) |
 
-Tests run without a GPU or models:
-
-```sh
-cd server && uv run -q --with pytest --with numpy pytest -q
-cd linux && cargo test
-```
-
-This is a personal project, built for my own setup (KDE Plasma, a Pixel
-phone, a home GPU box). It works well for me; expect some rough edges
-elsewhere.
+Run the available unit tests with `scripts/test-local.sh`. The suites use
+test inputs and can run without loading speech or cleanup models.

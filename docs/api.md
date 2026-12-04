@@ -292,12 +292,19 @@ It works on a phone screen and in a desktop browser.
 
 - **One key, two gestures.** A press starts recording at once.
   - Released within 300 ms: toggle. Recording continues until the next press
-    of any hark shortcut, which stops it.
+    of any dictation shortcut, which stops it.
   - Held 300 ms or longer: hold. Recording stops on release.
   - Recording stops by itself at 10 minutes.
   - The mode chosen at the press that started the recording applies.
-- **Bindings.** Linux: Ctrl+Space → `clean`, Ctrl+Shift+Space → `raw`,
-  configurable. Android: the bubble, mode chosen in settings.
+- **Dictation shortcuts.** Linux defaults to Ctrl+Space for `clean` and
+  Ctrl+Shift+Space for `raw`. On Android, the bubble uses the mode in settings.
+- **Linux tray menu.** The Hark tray icon's menu has "Paste last dictation",
+  which pastes the last nonempty response again from memory, and "Teach
+  selected name", which saves the highlighted spelling via `POST /v1/glossary`.
+  Both run only while Hark is idle; the items are greyed otherwise, and paste
+  is greyed until there is a response to paste. There are no shortcuts for them.
+  "Edit glossary" opens `<base URL>/#glossary` in the default browser, also
+  while busy.
 - **Busy.** While a request is in flight, a press is ignored with a short busy
   signal.
 - **Upload.** The WAV is kept (in memory on Linux, as an app cache file on

@@ -34,7 +34,7 @@ impl Display {
             watcher: Mutex::new(None),
         }
     }
-    pub async fn error(&self, message: &str, retry: bool) -> Result<()> {
+    pub async fn error(&self, summary: &str, message: &str, retry: bool) -> Result<()> {
         self.stop_watcher();
         let proxy = zbus::Proxy::new(
             &self.conn,
@@ -61,7 +61,7 @@ impl Display {
                     "Hark",
                     self.id.load(Ordering::Relaxed),
                     "audio-input-microphone",
-                    "Dictation failed",
+                    summary,
                     message,
                     actions,
                     hints,
@@ -121,7 +121,7 @@ impl Display {
 }
 
 enum Command {
-    Error(String, bool),
+    Error(&'static str, String, bool),
     Close,
     Snapshot(tokio::sync::oneshot::Sender<u32>),
 }
@@ -144,7 +144,7 @@ impl Notifications {
                     .unwrap_or_else(tokio::time::Instant::now);
                 tokio::select! {
                     command=rx.recv()=>match command {
-                        Some(Command::Error(message,retry))=>pending=Some((message,retry)),
+                        Some(Command::Error(summary,message,retry))=>pending=Some((summary,message,retry)),
                         Some(Command::Close)=> {
                             pending=None;
                             if let Some(d)=&display { notification_result(tokio::time::timeout(std::time::Duration::from_millis(500),d.close()).await.map_err(anyhow::Error::from).and_then(|r|r)); }
@@ -153,11 +153,11 @@ impl Notifications {
                         None=>break,
                     },
                     _=tokio::time::sleep_until(due), if pending.is_some()=> {
-                        let (message,retry)=pending.take().unwrap();
+                        let (summary,message,retry)=pending.take().unwrap();
                         last=Some(tokio::time::Instant::now()); // Failed attempts also count against the rate limit.
                         let result=tokio::time::timeout(std::time::Duration::from_secs(1), async {
                             if display.is_none() { display=Some(Display::new(tx.clone()).await?); }
-                            display.as_ref().unwrap().error(&message,retry).await
+                            display.as_ref().unwrap().error(summary,&message,retry).await
                         }).await.map_err(anyhow::Error::from).and_then(|r|r);
                         notification_result(result);
                     },
@@ -168,7 +168,15 @@ impl Notifications {
     }
     // Enqueue only: notification generation and D-Bus failures cannot stall dictation.
     pub fn error(&self, message: &str, retry: bool) {
-        let _ = self.commands.send(Command::Error(message.into(), retry));
+        let _ = self
+            .commands
+            .send(Command::Error("Dictation failed", message.into(), retry));
+    }
+    /// A plain notification without actions, e.g. a glossary confirmation or error.
+    pub fn notice(&self, summary: &'static str, message: &str) {
+        let _ = self
+            .commands
+            .send(Command::Error(summary, message.into(), false));
     }
     pub fn close(&self) {
         let _ = self.commands.send(Command::Close);

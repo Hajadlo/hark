@@ -3,8 +3,7 @@
 A private dictation endpoint on the GPU machine. The phone and the laptop
 upload a recording. The gateway does three things:
 
-- transcribes it with the configured GGUF (Parakeet English by default,
-  or Whisper large-v3-turbo for English and Czech);
+- transcribes it with a speech model such as Parakeet Ultra or Whisper large-v3-turbo;
 - cleans the text with a local LLM;
 - stores both versions in searchable SQLite history.
 
@@ -27,11 +26,14 @@ example the T3 composer).
   - `GET /health` needs no token. `GET /v1/models` lists modes in file order,
     followed by any omitted built-ins.
 - **Speech to text:** [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)
-  (`transcribe-cpp==0.3.1`, ggml on Vulkan). `VOICE_GATEWAY_ASR_MODEL` chooses
-  the GGUF; its default remains `parakeet-unified-en-0.6b-Q8_0.gguf`.
-  The same build runs on NVIDIA and AMD. The glossary goes to cleanup and
-  to the final Czech decode.
-  Whisper detects English/Czech automatically, with no language key or mode.
+  runs the configured GGUF on Vulkan. The setup below uses the tested
+  `transcribe-cpp==0.5.2` and explicitly selects Parakeet Ultra. The fallback
+  path for existing configurations is `parakeet-unified-en-0.6b-Q8_0.gguf`.
+  Parakeet Ultra recognizes mixed English and Czech. Glossary entries apply
+  during cleanup with Ultra. The language restriction and hinted speech
+  recognition described below are Whisper settings.
+
+  Whisper detects English/Czech automatically.
   `VOICE_GATEWAY_LANGUAGES` (default `en,cs`) restricts its decoder language:
   an outside detection triggers another decode forced to `cs` for Slavic
   labels (`sk,pl,sl,hr,sr,bs,ru,uk,be,bg,mk`), otherwise `en`. If that choice
@@ -43,8 +45,9 @@ example the T3 composer).
   English is allowed, the gateway also decodes forced English. English wins
   when its mean log probability plus **0.05** reaches the other decode's score.
   An initial `en` label keeps its single decode, and a singleton language
-  setting is honored. The installed 0.3.1 Whisper path returns no token rows;
-  a small adapter reads its generated C chunk trace's accepted mean log p,
+  setting is honored. For runtimes that return no token rows, such as the
+  earlier 0.3.1 Whisper binding, a small adapter reads the C chunk trace's
+  accepted mean log probability,
   weighted by consumed audio up to the next trace start rather than overlapping
   encoder windows.
   This is pinned-binding code, covered by native desktop checks. Warm-up logs
@@ -158,8 +161,8 @@ example the T3 composer).
   file atomically. A term must be 1–64 characters on one line, with no control
   characters, commas or leading `#`.
 - **Web page:** `GET /` serves `web/index.html` beside the resolved entry
-  point, with no caching and a restrictive CSP. This builder installs a
-  placeholder; the frontend supplies history, corrections and glossary views.
+  point, with no caching and a restrictive CSP. The page has history,
+  corrections, and glossary views.
   Only the Tailscale owner login can access it. Set `VOICE_GATEWAY_OWNER`
   (default `owner@example.com`); `Tailscale-User-Login` is compared without
   case. Owner API calls also require `X-Hark-Web: 1`, absent or same-host
@@ -170,7 +173,7 @@ example the T3 composer).
   64 MiB upload, 600 s of audio. Listens on `127.0.0.1:8766` only; Tailscale
   Serve publishes `https://<host>.<tailnet>.ts.net:8766`.
 
-Measured on the RTX 5080 with a 7.4 s English clip:
+In an earlier RTX 5080 test with a 7.4 s English clip:
 
 - speech to text 0.05 s;
 - cleanup 0.35–0.55 s for a sentence or two;
@@ -211,33 +214,59 @@ every request. The starter list is `server/glossary.txt`.
 
 ## Install
 
-On the GPU host:
+On the GPU host, run the following from the root of a fresh Hark checkout.
+Install Ollama and pull `qwen3:8b` first. The gateway expects Ollama on
+`127.0.0.1:11434` for the default cleanup mode.
 
 ```sh
-D=~/.local/share/voice-gateway
-mkdir -p $D/models && chmod 700 $D
-uv venv -q --python 3.13 $D/venv
-VIRTUAL_ENV=$D/venv uv pip install transcribe-cpp==0.3.1 av==19.0.1 numpy==2.5.4
-curl -fL -o $D/models/parakeet-unified-en-0.6b-Q8_0.gguf \
-  https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/main/parakeet-unified-en-0.6b-Q8_0.gguf
-(umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > $D/api-token)
-cp server/glossary.txt $D/glossary.txt
-cp server/modes.toml $D/modes.toml
-mkdir -p ~/.local/lib ~/.config/systemd/user
-# On the server with the main checkout:
-ln -s ~/Coding/projects/hark/server ~/.local/lib/hark-server
-ln -s ~/Coding/projects/hark/server/voice-gateway.service \
-  ~/.config/systemd/user/voice-gateway.service
-# On the desktop without a checkout, instead copy the whole directory and unit:
-# cp -a server ~/.local/lib/hark-server
-# cp server/voice-gateway.service ~/.config/systemd/user/voice-gateway.service
-systemctl --user daemon-reload && systemctl --user enable --now voice-gateway
+D="$HOME/.local/share/voice-gateway"
+install -d -m 700 "$D" "$D/models"
+uv venv -q --python 3.13 "$D/venv"
+uv pip install --python "$D/venv/bin/python" \
+  transcribe-cpp==0.5.2 av==19.0.2 numpy==2.5.4
+curl -fL -o "$D/models/parakeet-ultra-Q8_0.gguf" \
+  https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be/parakeet-ultra-Q8_0.gguf
+if [ ! -e "$D/api-token" ]; then
+  (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$D/api-token")
+fi
+[ -e "$D/glossary.txt" ] || cp server/glossary.txt "$D/glossary.txt"
+[ -e "$D/modes.toml" ] || cp server/modes.toml "$D/modes.toml"
+mkdir -p "$HOME/.local/lib" "$HOME/.config/systemd/user"
+ln -s "$PWD/server" "$HOME/.local/lib/hark-server"
+ln -s "$PWD/server/voice-gateway.service" "$HOME/.config/systemd/user/voice-gateway.service"
+```
+
+Set `VOICE_GATEWAY_ASR_MODEL` in `~/.config/voice-gateway.env` to the absolute
+path of the downloaded model. Set `VOICE_GATEWAY_OWNER` to your Tailscale
+login to use the web page. On an existing installation, update those
+settings in place and keep the existing token, glossary, and modes.
+
+Start the gateway and expose it to your tailnet:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now voice-gateway
 tailscale serve --bg --https=8766 http://127.0.0.1:8766
 ```
 
-Ollama must serve the cleanup model: `ollama pull qwen3:8b`. On the desktop,
-the existing user-space `ollama.service` also serves Handy's cleanup and
-gbrain embeddings.
+## Optional latency settings
+
+- **Faster cleanup.** Use the [Ollama systemd drop-in](examples/ollama-hark-latency.conf)
+  with an Ollama build that supports the llama.cpp runner's
+  `LLAMA_ARG_SPEC_TYPE` setting. It was tested on Ollama 0.40.18 with
+  Qwen3:8B. Copy its contents into the drop-in for your Ollama service.
+  Use `systemctl --user edit ollama.service` for a user unit or
+  `sudo systemctl edit ollama.service` for a system unit, then restart that
+  service. The drop-in also keeps the model loaded for 12 hours between
+  requests.
+- **RX 6600 wake-up delay.** On Linux with `amdgpu`, the optional
+  [udev rule](examples/99-hark-rx6600-autosuspend.rules) sets the runtime
+  autosuspend delay to one hour. Install it as a root-owned file at
+  `/etc/udev/rules.d/99-hark-rx6600-autosuspend.rules` and reboot when
+  convenient. Verify `power/control` is `auto` and
+  `power/autosuspend_delay_ms` is `3600000` on your GPU's PCI device.
+  The timer runs from the last GPU activity, including dictation, and a
+  longer awake period can increase idle power use.
 
 ## Clients
 
@@ -274,7 +303,11 @@ sqlite3 -header -column ~/.local/share/voice-gateway/history.sqlite3 \
 Open `https://<host>.<tailnet>.ts.net:8766/` while signed into Tailscale as
 the owner. API details and response shapes: `docs/api.md`.
 
-The live setup uses Whisper large-v3-turbo for English and Czech:
+The journal logs speech and cleanup durations plus separate timings for
+request body read, multipart parsing, queueing, history writes, and response
+writes. The timing lines contain no transcript text.
+
+To use Whisper large-v3-turbo for English and Czech instead:
 
 ```ini
 VOICE_GATEWAY_ASR_MODEL=/absolute/path/to/whisper-large-v3-turbo-Q8_0.gguf

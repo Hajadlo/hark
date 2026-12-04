@@ -3,8 +3,39 @@
 One Rust binary for the desktop and laptop. The default shortcuts mirror Handy's
 current setup: Ctrl+Space cleans dictation; Ctrl+Shift+Space returns raw text.
 A press begins capture immediately. Release before 300 ms keeps recording until
-any configured shortcut is pressed again; a longer hold stops on release.
+any dictation shortcut is pressed again; a longer hold stops on release.
 Capture stops at ten minutes. Busy presses are ignored.
+
+Two text actions and a glossary link live in the Hark icon in the system tray
+(bottom right; a microphone). Click the icon to open its menu; no extra
+shortcut to remember. Hovering the icon shows whether Hark is ready and which
+keys dictate. The text actions are greyed while Hark is recording or working,
+and "Paste last dictation" is greyed until there is something to paste.
+
+- **Paste last dictation.** Click into the text field, then choose it from the
+  tray menu. Hark remembers the last nonempty result in memory before it tries
+  to paste it, so you can recover text even if no field had focus the first
+  time. Replay uses the saved text without a recording or request, through the
+  same clipboard paste and restore as dictation. It pastes 300 ms after the
+  click so the menu can close and focus can return to the window you were in.
+  If the text does not appear, click into the field and choose it again; the
+  text stays remembered.
+- **Teach selected name.** Highlight the correctly spelled name in a text field
+  that supports Wayland text selection, then choose it from the tray menu. Hark
+  reads KDE’s primary selection (no Ctrl+C), which can retain the most recent
+  highlight, so highlight the intended name just before. The regular clipboard
+  stays untouched. The gateway saves the spelling for future cleaned dictation.
+  A name must fit on one line of up to 64 characters. Use `glossary.txt` to
+  associate an exact mishearing with a name.
+- **Edit glossary.** Opens the gateway's glossary page (`url` + `/#glossary`)
+  in the default browser through `xdg-open`, where you can add or remove the
+  names you taught. It works while Hark is busy. If the browser cannot be
+  started, a notification says so and gives the address.
+
+If Hark is busy or has nothing to paste, the choice does nothing else and a
+notification says why. The tray runs beside dictation: if Plasma's tray is
+missing or restarts, Hark logs it, keeps dictating and puts the icon back when
+the tray returns. `tray = false` hides the icon.
 
 The host portal required confirmation, so the client uses KDE's kglobalaccel
 D-Bus press/release signals. See `docs/hotkeys.md` for the spike, event logs,
@@ -65,6 +96,9 @@ Shift, Alt or Meta/Super modifiers. At least one modifier is required.
 For dictation, avoid shortcuts containing Alt or Meta: if either remains held
 when insertion fires, it changes the injected Ctrl+V. Ctrl and Shift are
 harmless; Ctrl+Shift+V also pastes in Electron apps and terminals.
+`paste_last_key` and `teach_name_key` from earlier builds are still accepted
+so existing configs load, but they bind nothing (Hark logs a warning); on start
+Hark removes their old entries from KDE's shortcut settings.
 `input_device` is an exact cpal/ALSA device name from `hark audio-devices`.
 CPAL 0.16 lists built-in ALSA PCMs and available hardware, not arbitrary ALSA
 hint names. For a specific PipeWire source, a process-specific ALSA config can

@@ -62,6 +62,11 @@ fn action(app: &str, index: usize) -> Vec<String> {
         format!("Dictation {index}"),
     ]
 }
+/// KDE action ids and labels of the removed text shortcuts, unregistered at bind.
+const LEGACY_ACTIONS: [[&str; 2]; 2] = [
+    ["paste-last", "Paste last dictation"],
+    ["teach-name", "Add selected name to glossary"],
+];
 fn handy_present() -> bool {
     std::fs::read_dir("/proc").is_ok_and(|entries| {
         entries.flatten().any(|entry| {
@@ -221,6 +226,13 @@ impl Backend {
             "org.kde.KGlobalAccel",
         )
         .await?;
+        if self.app == APP {
+            // Text actions moved to the tray menu; drop their old KDE entries.
+            for a in LEGACY_ACTIONS {
+                let a: Vec<String> = [APP, a[0], "Hark", a[1]].map(String::from).into();
+                let _ = p.call::<_, _, bool>("unRegister", &a).await;
+            }
+        }
         for (i, s) in shortcuts.iter().enumerate() {
             let a = action(self.app, i);
             let key = qt_key(&s.key)?;
@@ -310,7 +322,7 @@ pub async fn kde_spike() -> Result<()> {
         key: "Ctrl+Alt+Shift+F10".into(),
         mode: "raw".into(),
     }];
-    let backend = Backend::bind(&shortcuts, tx).await?;
+    let backend = Backend::bind_test(&shortcuts, tx).await?;
     let clock = std::time::Instant::now();
     let result = async { loop {
         tokio::select! {

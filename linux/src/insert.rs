@@ -386,29 +386,76 @@ impl Deadline {
         )
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PasteKind {
+    Dictation,
+    Replay,
+}
+
 pub fn insert(
     text: &str,
     keyboard: &mut Keyboard,
     restore_delay_ms: u64,
     deadline: Deadline,
+    kind: PasteKind,
 ) -> Result<()> {
-    insert_with(text, |end| keyboard.paste(end), restore_delay_ms, deadline)
+    insert_with(
+        text,
+        |end| keyboard.paste(end),
+        restore_delay_ms,
+        deadline,
+        kind,
+    )
 }
 fn insert_with(
     text: &str,
     paste: impl FnOnce(&Deadline) -> Result<()>,
     restore_delay_ms: u64,
     deadline: Deadline,
+    kind: PasteKind,
 ) -> Result<()> {
     insert_phases(
-        |end| Clipboard::save_until(end, false),
+        |end| Clipboard::save_until(end, kind == PasteKind::Replay),
         |end| copy_text(text, end),
         paste,
         |original, end| original.restore_until(end),
         restore_delay_ms,
         deadline,
+        kind,
     )
 }
+
+pub fn primary_selection() -> Result<Option<String>> {
+    let output = helper_output(
+        &["primary-selection"],
+        Instant::now() + SAVE_BUDGET,
+        "read Wayland text selection",
+    )?;
+    if output.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        String::from_utf8(output).context("selection is not UTF-8 text")?,
+    ))
+}
+
+// Wayland operations run in a helper so a stalled owner cannot hang Hark.
+pub fn write_primary_selection() -> Result<()> {
+    let (mut pipe, _) = match paste::get_contents(
+        paste::ClipboardType::Primary,
+        paste::Seat::Unspecified,
+        paste::MimeType::Text,
+    ) {
+        Ok(contents) => contents,
+        Err(paste::Error::ClipboardEmpty | paste::Error::NoMimeType) => return Ok(()),
+        Err(error) => return Err(error).context("could not read Wayland text selection"),
+    };
+    let mut bytes = Vec::new();
+    read_pipe(&mut pipe, &mut bytes, Instant::now() + MIME_BUDGET)?;
+    std::io::stdout().write_all(&bytes)?;
+    Ok(())
+}
+
 // Save/copy/paste may exhaust their phase, but cannot spend the cleanup reserve.
 // The callbacks also let tests exercise the real orchestration without a desktop.
 fn insert_phases<T>(
@@ -418,6 +465,7 @@ fn insert_phases<T>(
     restore: impl FnOnce(&T, Instant) -> Result<()>,
     restore_delay_ms: u64,
     deadline: Deadline,
+    kind: PasteKind,
 ) -> Result<()> {
     ensure!(
         restore_delay_ms <= crate::config::MAX_RESTORE_DELAY_MS,
@@ -435,6 +483,9 @@ fn insert_phases<T>(
     paste_deadline.check()?;
     let original = match save(paste_deadline.end) {
         Ok(original) => Some(original),
+        Err(error) if kind == PasteKind::Replay => {
+            return Err(error.context("clipboard backup failed"));
+        }
         Err(_) => {
             eprintln!("warning: clipboard save failed; pasting without clipboard restoration");
             None
@@ -629,8 +680,27 @@ mod tests {
             },
             restore_delay,
             deadline.clone(),
+            PasteKind::Dictation,
         );
         (result, pasted.get(), restored.get(), clipboard.into_inner())
+    }
+    #[test]
+    fn replay_does_not_change_the_clipboard_if_its_backup_fails() {
+        let result = insert_phases::<()>(
+            |_| anyhow::bail!("unreadable clipboard"),
+            |_| panic!("must not replace clipboard"),
+            |_| panic!("must not send Ctrl+V"),
+            |_, _| panic!("must not restore missing backup"),
+            60,
+            Deadline::new(INSERT_BUDGET),
+            PasteKind::Replay,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("clipboard backup failed")
+        );
     }
     #[test]
     fn slow_save_and_copy_preserve_restore_budget() {
@@ -925,6 +995,7 @@ pub fn insert_print(text: String, restore_delay_ms: u64, deadline: Deadline) -> 
         },
         restore_delay_ms,
         deadline,
+        PasteKind::Dictation,
     )
 }
 pub async fn clipboard_hang_run(args: &[String]) -> Result<()> {
@@ -973,6 +1044,7 @@ pub async fn clipboard_hang_test() -> Result<()> {
                 },
                 60,
                 deadline,
+                PasteKind::Dictation,
             )
         })
         .await?;

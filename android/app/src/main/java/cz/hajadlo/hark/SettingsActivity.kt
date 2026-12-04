@@ -74,7 +74,7 @@ class SettingsActivity : Activity() {
         caption("Server URL")
         url = EditText(this).apply {
             setSingleLine()
-            hint = "https://host.tailb9a5ba.ts.net:8766"
+            hint = "https://gpu-host.your-tailnet.ts.net:8766"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setText(settings.base)
         }

@@ -8,6 +8,7 @@ use std::{
     sync::atomic::{AtomicU16, Ordering},
     time::Duration,
 };
+const GLOSSARY_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct Uploader {
     client: Client,
@@ -158,6 +159,47 @@ impl Uploader {
             tokio::time::sleep(Duration::from_secs(attempt + 1)).await;
         }
         unreachable!()
+    }
+    /// Adds one glossary spelling through the authenticated API; true if it was new.
+    /// Errors never quote the term, so the caller may log or show them.
+    pub async fn add_term(&self, term: &str) -> Result<bool> {
+        let request = self
+            .client
+            .post(format!("{}/v1/glossary", self.config.url))
+            .bearer_auth(&self.config.token)
+            .header("X-Hark-Device", &self.config.device)
+            .header(
+                "User-Agent",
+                concat!("hark-linux/", env!("CARGO_PKG_VERSION")),
+            )
+            .json(&serde_json::json!({ "term": term }))
+            .timeout(GLOSSARY_TIMEOUT)
+            .send();
+        let response = tokio::time::timeout(GLOSSARY_TIMEOUT, request)
+            .await
+            .map_err(|_| anyhow::anyhow!("glossary request timed out"))?
+            .map_err(|_| anyhow::anyhow!("network error or timeout contacting server"))?;
+        let status = response.status();
+        let body = tokio::time::timeout(GLOSSARY_TIMEOUT, response.bytes())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let json = body
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
+        if status != StatusCode::OK {
+            let message = json
+                .as_ref()
+                .and_then(|j| j["error"]["message"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("server returned HTTP {status}"));
+            let message = self.config.redact(&message);
+            if matches!(status.as_u16(), 401 | 403) {
+                bail!("check the token: {message}");
+            }
+            bail!("{message}");
+        }
+        json.and_then(|j| j["added"].as_bool())
+            .ok_or_else(|| anyhow::anyhow!("invalid glossary response"))
     }
     pub async fn models(&self) -> Result<serde_json::Value> {
         let r = self
@@ -339,6 +381,100 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+    fn serve_once(
+        status: &'static str,
+        body: &'static str,
+    ) -> (Config, std::thread::JoinHandle<(String, String)>) {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Config {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "x".repeat(32),
+            device: "test".into(),
+            ..Config::default()
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = vec![];
+            let mut buf = [0; 4096];
+            let end = loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                bytes.extend_from_slice(&buf[..n]);
+                if let Some(p) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..end]).into_owned();
+            let length: usize = headers
+                .to_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: ").map(str::to_owned))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            while bytes.len() < end + length {
+                let n = stream.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            write!(stream,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            (headers, String::from_utf8(bytes[end..].to_vec()).unwrap())
+        });
+        (config, server)
+    }
+    #[tokio::test]
+    async fn glossary_term_is_an_authenticated_json_post() {
+        let (config, server) = serve_once("200 OK", r#"{"terms":["Kateřina"],"added":true}"#);
+        assert!(
+            Uploader::new(&config)
+                .unwrap()
+                .add_term("Kateřina")
+                .await
+                .unwrap()
+        );
+        let (headers, body) = server.join().unwrap();
+        assert!(headers.starts_with("POST /v1/glossary HTTP/1.1\r\n"));
+        let headers = headers.to_lowercase();
+        assert!(headers.contains("authorization: bearer xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+        assert!(headers.contains("content-type: application/json"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"term": "Kateřina"})
+        );
+        let (config, server) = serve_once("200 OK", r#"{"terms":["Kateřina"],"added":false}"#);
+        assert!(
+            !Uploader::new(&config)
+                .unwrap()
+                .add_term("kateřina")
+                .await
+                .unwrap()
+        );
+        server.join().unwrap();
+    }
+    #[tokio::test]
+    async fn glossary_rejection_reports_without_the_term() {
+        let (config, server) = serve_once(
+            "401 Unauthorized",
+            r#"{"error":{"message":"Missing or wrong credentials."}}"#,
+        );
+        let error = Uploader::new(&config)
+            .unwrap()
+            .add_term("Přemysl")
+            .await
+            .unwrap_err()
+            .to_string();
+        server.join().unwrap();
+        assert!(error.contains("check the token"), "{error}");
+        assert!(!error.contains("Přemysl"));
     }
     #[tokio::test]
     async fn multipart_headers_fields_length() {

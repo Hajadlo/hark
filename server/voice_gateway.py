@@ -309,14 +309,17 @@ def create_server(transcribe, token, state, cleanup=clean, port=PORT, owner=None
             self.fail(403, "Cross-origin requests are not allowed.")
 
         def transcription(self):
+            request_started = time.monotonic()
             body = self.read_body()
             if body is None:
                 return
+            body_received = time.monotonic()
             fields = parse_form(self.headers.get("Content-Type", ""), body)
             if not fields.get("file"):
                 return self.fail(400, "An audio file is required.")
             mode_name, mode = modes.resolve(fields.get("model", b"").decode(errors="replace") or "clean")
             as_text = fields.get("response_format", b"").decode(errors="replace") == "text"
+            queued = time.monotonic()
             if not lock.acquire(timeout=QUEUE_TIMEOUT):
                 return self.fail(503, "Another recording is still processing. Please retry.")
             try:
@@ -351,11 +354,19 @@ def create_server(transcribe, token, state, cleanup=clean, port=PORT, owner=None
                 if not NAME.fullmatch(record["device"]):
                     record["device"] = "unknown"
                 # Text only: no audio is kept, and transcripts stay out of the journal.
+                history_started = time.monotonic()
                 entry_id = history.add(record) if raw else None
+                history_finished = time.monotonic()
             finally:
                 lock.release()
             logging.info("%.1fs audio: speech %.2fs, cleanup %s %.2fs", seconds, record["asr_seconds"], status, record["cleanup_seconds"])
+            reply_started = time.monotonic()
             self.reply(200, text if as_text else {"text": text, "id": entry_id, "mode": mode_name, "cleanup": status, "language": language}, as_text=as_text)
+            logging.info(
+                "dictation overhead: body %.3fs, parse %.3fs, queue %.3fs, history %.3fs, reply %.3fs",
+                body_received - request_started, queued - body_received, started - queued,
+                history_finished - history_started, time.monotonic() - reply_started,
+            )
 
         def log_message(self, format, *args):
             logging.info("%s %s", self.address_string(), format % args)

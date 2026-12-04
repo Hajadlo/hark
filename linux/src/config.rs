@@ -28,6 +28,13 @@ pub struct Config {
     pub insert: String,
     pub overlay: bool,
     pub overlay_output: Option<String>,
+    /// Shows the Hark icon and its text-action menu in the system tray.
+    pub tray: bool,
+    /// Removed text shortcuts, still accepted so older configs load; ignored.
+    #[serde(rename = "paste_last_key")]
+    pub legacy_paste_last_key: Option<String>,
+    #[serde(rename = "teach_name_key")]
+    pub legacy_teach_name_key: Option<String>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -52,6 +59,9 @@ impl Default for Config {
             insert: "paste".into(),
             overlay: true,
             overlay_output: None,
+            tray: true,
+            legacy_paste_last_key: None,
+            legacy_teach_name_key: None,
         }
     }
 }
@@ -111,6 +121,16 @@ impl Config {
             );
         }
         Ok(c)
+    }
+    /// The removed text-shortcut keys this config still sets; they bind nothing.
+    pub fn legacy_keys(&self) -> Vec<&'static str> {
+        [
+            ("paste_last_key", &self.legacy_paste_last_key),
+            ("teach_name_key", &self.legacy_teach_name_key),
+        ]
+        .into_iter()
+        .filter_map(|(name, key)| key.is_some().then_some(name))
+        .collect()
     }
     pub fn load(path: &Path) -> Result<Self> {
         let meta = fs::symlink_metadata(path).context("read config metadata")?;
@@ -185,6 +205,26 @@ mod tests {
         assert_eq!(c.tap_ms, 300);
         assert!(Config::parse("token='secret'").is_err());
         assert!(Config::parse(&(config() + "insert='oops'")).is_err());
+    }
+    #[test]
+    fn removed_text_shortcut_keys_still_parse_and_bind_nothing() {
+        let c = Config::parse(&config()).unwrap();
+        assert!(c.tray);
+        assert!(c.legacy_keys().is_empty());
+        // Configs deployed with the text shortcuts keep loading, including keys
+        // that would have collided; only dictation shortcuts remain.
+        for extra in [
+            "paste_last_key = 'Ctrl+Alt+Space'\nteach_name_key = 'Ctrl+Alt+Shift+Space'\n",
+            "paste_last_key = ''\nteach_name_key = ''\n",
+            "paste_last_key = 'Ctrl+Space'\nteach_name_key = 'not a chord'\n",
+        ] {
+            let c = Config::parse(&(config() + extra + "tray = false\n")).unwrap();
+            assert_eq!(c.legacy_keys(), ["paste_last_key", "teach_name_key"]);
+            assert!(!c.tray);
+            let keys: Vec<_> = c.shortcuts.iter().map(|s| s.key.as_str()).collect();
+            assert_eq!(keys, ["Ctrl+Space", "Ctrl+Shift+Space"]);
+        }
+        assert!(Config::parse(&(config() + "paste_last_key = 1\n")).is_err());
     }
     #[test]
     fn permissions_fixed_and_symlinks_rejected() {

@@ -6,6 +6,7 @@ mod hotkeys;
 mod insert;
 mod overlay;
 mod state;
+mod tray;
 mod upload;
 mod wav;
 use anyhow::{Context, Result, bail, ensure};
@@ -44,6 +45,9 @@ async fn dispatch() -> Result<()> {
     }
     if command == "clipboard-hang-serve" {
         return insert::serve_clipboard(true);
+    }
+    if command == "primary-selection" {
+        return insert::write_primary_selection();
     }
     if command == "clipboard-types" {
         return insert::read_clipboard(None);
