@@ -221,6 +221,9 @@ class Recognizer:
         self.whisper_options = whisper_options if model.arch == 'whisper' else None
         self.confidence_active = True
         self._check_confidence = False
+        # Parakeet biases its decoder toward listed terms; Whisper gets them as a prompt instead.
+        supports = getattr(model, 'supports', None)
+        self.boosts_vocabulary = model.arch != 'whisper' and callable(supports) and supports('vocabulary')
 
     def warmup(self, pcm, czech_prompt=None, english_prompt=None):
         self.run(pcm, warmup=True)
@@ -241,12 +244,14 @@ class Recognizer:
                 except Exception as error:
                     logging.warning('Optional Czech warm-up failed (%s).',type(error).__name__)
 
-    def run(self, pcm, *, warmup=False, czech_prompt=None, english_prompt=None, english_terms=()):
+    def run(self, pcm, *, warmup=False, czech_prompt=None, english_prompt=None, english_terms=(), vocabulary=()):
         self._check_confidence = warmup and self.model.arch=='whisper'
         admitted, clear_voice = (True,False) if warmup else speech_evidence(pcm)
         if not admitted:
             return '', None
         options = {'timestamps':'none'}
+        if self.boosts_vocabulary and vocabulary:
+            options['vocabulary'] = list(vocabulary)
         long_whisper = self.whisper_options and len(pcm)>30*16000
         if long_whisper:
             options.update(timestamps='segment',family=self.whisper_options(condition_on_prev_tokens=False))

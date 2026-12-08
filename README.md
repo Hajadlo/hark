@@ -31,6 +31,14 @@ flowchart LR
   preserving the spoken languages and hesitations that carry meaning, such as
   *I think*. It uses your glossary. If the rewrite guard rejects a response,
   Hark returns the raw transcript.
+- **Names and jargon.** Parakeet listens with your glossary terms boosted.
+  Glossary mishearings such as `Mork: Morg` are fixed exactly before cleanup.
+  Czech names come out Czech, not Polish (Lukasz -> Lukáš), and colleagues'
+  names follow your team directory. When a mishearing is itself an English
+  word (`Wolt: vault`, `bettor: better`), the model is asked about that one
+  word in its sentence and the term replaces it only when the model is
+  confident. On 210 labeled past cases it fixed 25 of 26 Wolt and 11 of 25
+  bettor while changing none of 127 real uses of "better". [How it works](server/README.md)
 
 ## Current setup and measured latency
 

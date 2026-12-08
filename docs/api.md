@@ -18,6 +18,7 @@ strip a trailing `/` or `/v1` the user pastes, and append the paths below.
 | `POST /v1/audio/transcriptions` | yes | no |
 | `GET /v1/models` | yes | yes |
 | `GET /v1/history` | yes | yes |
+| `POST /v1/history/reprocess` | yes | yes |
 | `GET /v1/corrections` | yes | yes |
 | `GET`, `POST`, `DELETE /v1/glossary` | yes | yes |
 | `GET /` (web page) | no | yes |
@@ -205,6 +206,21 @@ Response: `{"data": [<entry>, ...], "next_before": 17}`, newest first (by
 `id`). Pass `next_before` as `before` for the next page; it is `null` on the
 last page. A bad parameter is `400`.
 
+### POST /v1/history/reprocess
+
+Send `{"id": 42, "mode": "clean"}` as JSON to re-run cleanup on the
+entry's saved raw text. Mode defaults to `clean`. Choose a mode with a
+cleanup prompt from `GET /v1/models`.
+
+The response contains the preview `text`, the chosen `mode`, and the
+`cleanup` status. The preview uses the current glossary and the mode's
+rewrite guard. A failed or rejected cleanup returns the saved raw text.
+The operation uses text only and leaves History as it was.
+
+An invalid ID or mode returns `400`. A missing entry returns `404`. An
+entry without raw text returns `422`. If inference is busy, the response
+is `503` and the caller can retry.
+
 ### Import
 
 At startup, if `<state>/history.jsonl` exists, its records are imported in one
@@ -216,8 +232,8 @@ that.
 
 ## GET /v1/corrections
 
-Word-level substitutions the cleanup made across the history, so a recurring
-mishearing can become a glossary term with one click.
+Word-level substitutions the cleanup made across the history. Review a
+recurring mishearing and save it as a glossary hint.
 
 - **Source:** entries with `cleanup` = `ok`.
 - **Method:** `difflib.SequenceMatcher` over the word lists of `raw` and
@@ -247,7 +263,7 @@ when `final` equals a glossary term, case-insensitively.
 `<state>/glossary.txt`: one term per line, `#` comments, re-read on every
 request. A line may add how the recognizer mishears the term after a colon
 and a space: `skald: sculpt, kalt` (`Re:Zero` stays one term). Cleanup is then told those forms mean the term; the
-term alone is what the rest of the API sees.
+term remains the canonical glossary spelling.
 
 - `GET /v1/glossary` → `{"terms": ["Claude Code", ...], "hints": {"skald":
   ["sculpt", "kalt"]}}`, terms in file order, `hints` only for lines that have
@@ -256,11 +272,19 @@ term alone is what the rest of the API sees.
   it is already there (case-insensitive) → `{"terms": [...], "added": true}`
   (or `false`).
 - `DELETE /v1/glossary?term=<url-encoded>` → removes the matching lines
-  (case-insensitive, matching the part before any colon) → `{"terms": [...], "removed": true}` (or `false`).
+  (case-insensitive, matching the spelling before `: `) → `{"terms": [...], "removed": true}` (or `false`).
+- `POST /v1/glossary`, body `{"term": "Jiří", "heard_as": "Yirzhee"}` → adds
+  one hint. It also creates the spelling if needed. Other hints stay
+  available. The response has the same shape as the term-only request.
+  `added` is false when the hint is already saved.
+- `DELETE /v1/glossary?term=<encoded>&heard_as=<encoded>` → removes one
+  hint and keeps the term. The response has the same shape as the term-only
+  request. `removed` is false when that hint is absent.
 - A term is trimmed and must be 1–64 characters on one line, with no control
-  character, no comma, no colon followed by a space and no leading `#`;
-  otherwise `400`. Hints are
-  added by editing the file.
+  character, no comma, no colon followed by a space and no leading `#`.
+  A hint is trimmed and must be 1–128 characters on one line, with no
+  control characters or commas. Hints match case-insensitively and use
+  Unicode canonical equivalence. Invalid input returns `400`.
 - A write keeps comments, blank lines and order, and replaces the file
   atomically (a temp file in the same directory, then rename).
 
@@ -281,10 +305,13 @@ The page calls `/v1/*` with `X-Hark-Web: 1` and no token. It offers:
 - **History:** newest first, a search box, paging with `next_before`. Each
   entry shows local time, device, mode and the final text, the raw text on
   demand, a Copy button for the final text, and "Add to glossary" for selected
-  text or a typed term.
-- **Corrections:** the `/v1/corrections` list, with an Add button per row,
-  disabled when `in_glossary`.
-- **Glossary:** the terms, each with Remove.
+  text or a typed term. **Re-run cleanup** opens a mode picker and a copyable
+  preview using the entry's raw text.
+- **Corrections:** choose **Teach** to review and edit the mishearing and
+  corrected spelling before saving the hint. Cleanup considers the hint on
+  the next clean dictation.
+- **Glossary:** see the saved terms and their hints. Remove a single hint or
+  an entire term.
 
 It works on a phone screen and in a desktop browser.
 

@@ -11,6 +11,7 @@ English and Czech may occur in the same sentence. Keep every word in its spoken 
 Never remove diacritics. Never respell a Czech word that already has its diacritics. Conservatively add missing Czech diacritics; do not add letters or change grammatical form (zitra -> zítra, not zítřka).
 Never translate, shorten or anglicize Czech-inflected English loanwords: pushni, pušni, mergni, commitni, deployni. Keep those forms. Pušni stays Pušni; Pushni stays Pushni; Deployni stays Deployni.
 Recognize Czech spoken punctuation (tečka, čárka, otazník, nový řádek). Use matching glossary names even within English sentences.
+Keep swear words and profanity exactly as spoken; never soften or replace them.
 Do not paraphrase, invent facts, expand abbreviations, or change the word order."""
 
 [raw]

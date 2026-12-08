@@ -23,9 +23,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from gateway_state import Glossary, History, Modes, NAME, parameter, read_glossary
+from czech_names import czech_name_spelling, load_people
+from gateway_state import Glossary, History, Modes, NAME, parameter, read_glossary, read_glossary_hints
 from recognition import Recognizer, czech_initial_prompt, english_initial_prompt
-from spelling_guard import restore_diacritics
+from heard_as import respell_heard_as
+from lookalike import judge_lookalikes, read_notes
+from spelling_guard import numbers_kept, restore_diacritics, terms_kept
 
 STATE = Path(os.environ.get("VOICE_GATEWAY_STATE", str(Path.home() / ".local/share/voice-gateway")))
 ASR_MODEL = os.environ.get("VOICE_GATEWAY_ASR_MODEL", str(STATE / "models/parakeet-unified-en-0.6b-Q8_0.gguf"))
@@ -40,6 +43,8 @@ QUEUE_TIMEOUT = 60
 OWNER = os.environ.get("VOICE_GATEWAY_OWNER", "owner@example.com")
 # Whisper also gets the glossary on English decodes (a second, hinted pass).
 ENGLISH_HINT = os.environ.get("VOICE_GATEWAY_ENGLISH_HINT", "") == "1"
+# One line about the speaker for the look-alike judge, e.g. their field and employer.
+SPEAKER_CONTEXT = os.environ.get("VOICE_GATEWAY_SPEAKER_CONTEXT", "")
 CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
        "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; "
        "base-uri 'none'; form-action 'none'")
@@ -55,6 +60,7 @@ English and Czech may occur in the same sentence. Keep every word in its spoken 
 Never remove diacritics. Never respell a Czech word that already has its diacritics. Conservatively add missing Czech diacritics; do not add letters or change grammatical form (zitra -> zítra, not zítřka).
 Never translate, shorten or anglicize Czech-inflected English loanwords: pushni, pušni, mergni, commitni, deployni. Keep those forms. Pušni stays Pušni; Pushni stays Pushni; Deployni stays Deployni.
 Recognize Czech spoken punctuation (tečka, čárka, otazník, nový řádek). Use matching glossary names even within English sentences.
+Keep swear words and profanity exactly as spoken; never soften or replace them.
 Do not paraphrase, invent facts, expand abbreviations, or change the word order."""
 
 
@@ -103,8 +109,12 @@ def load_transcriber():
             pcm = decode_audio(av, np, data)
         except (av.error.FFmpegError, EOFError) as error:
             raise ValueError("The upload is not a readable audio file.") from error
-        terms = read_glossary(STATE / "glossary.txt") if ENGLISH_HINT else []
-        text, language = recognizer.run(pcm, czech_prompt=czech_prompt(), english_prompt=english_prompt(), english_terms=terms)
+        glossary = read_glossary(STATE / "glossary.txt")
+        hints = read_glossary_hints(STATE / "glossary.txt")
+        text, language = recognizer.run(pcm, czech_prompt=czech_prompt(), english_prompt=english_prompt(),
+                                        english_terms=glossary if ENGLISH_HINT else [], vocabulary=glossary)
+        text = respell_heard_as(czech_name_spelling(text, load_people(STATE / "people.txt")), hints)
+        text = judge_lookalikes(text, hints, LLM_URL, LLM_MODEL, SPEAKER_CONTEXT, read_notes(STATE / "term-notes.txt"))
         return text, len(pcm) / 16000, language
 
     return transcribe
@@ -143,6 +153,8 @@ def clean(raw, glossary, url=LLM_URL, model=LLM_MODEL, *, prompt=PROMPT, drift_g
     # A cleanup only trims and punctuates; a much longer or shorter text means the model answered or dropped content.
     if drift_guard and (not text or not 0.4 * len(raw) <= len(text) <= 1.3 * len(raw) + 20):
         return raw, "rejected"
+    if drift_guard and not (numbers_kept(raw, text) and terms_kept(raw, text, glossary or [])):
+        return raw, "rejected"
     if drift_guard:
         restored = restore_diacritics(raw,text)
         if restored is None:
@@ -175,6 +187,16 @@ def create_server(transcribe, token, state, cleanup=clean, port=PORT, owner=None
     history = History(state, modes)
     glossary = Glossary(state / "glossary.txt")
     owner = OWNER if owner is None else owner
+
+    def apply_cleanup(raw, mode):
+        if not raw or "prompt" not in mode:
+            return raw, "off"
+        if cleanup is clean:
+            terms, hints = glossary.snapshot()
+            return cleanup(raw, terms, url=LLM_URL, model=LLM_MODEL, prompt=mode["prompt"],
+                           drift_guard=mode.get("drift_guard", True), hints=hints)
+        # Keep the original two-argument fake-cleanup seam for callers.
+        return cleanup(raw, glossary.read())
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, status, payload, as_text=False, page=False):
@@ -239,6 +261,44 @@ def create_server(transcribe, token, state, cleanup=clean, port=PORT, owner=None
                 raise ValueError("Incomplete request body.")
             return body
 
+        def read_json_object(self, error_message):
+            if self.headers.get_content_type() != "application/json":
+                raise ValueError("Send application/json.")
+            body = self.read_body()
+            if body is None:
+                return None
+            try:
+                payload = json.loads(body)
+            except (ValueError, UnicodeError):
+                raise ValueError(error_message) from None
+            if not isinstance(payload, dict):
+                raise ValueError(error_message)
+            return payload
+
+        def reprocess_history(self, current_modes):
+            payload = self.read_json_object("Send a JSON object with a history id and optional mode.")
+            if payload is None:
+                return
+            entry_id = payload.get("id")
+            if type(entry_id) is not int or not 1 <= entry_id <= 2**63 - 1:
+                raise ValueError("id must be a positive history entry ID.")
+            mode_name = payload.get("mode", "clean")
+            if not isinstance(mode_name, str) or "prompt" not in current_modes.get(mode_name, {}):
+                raise ValueError("Choose an available cleanup mode.")
+            raw = history.raw_for_entry(entry_id)
+            if raw is None:
+                return self.fail(404, "History entry not found.")
+            raw = raw.strip()
+            if not raw:
+                return self.fail(422, "This history entry has no raw text to clean up.")
+            if not lock.acquire(blocking=False):
+                return self.fail(503, "Hark is already processing a dictation or preview. Please retry.")
+            try:
+                text, status = apply_cleanup(raw, current_modes[mode_name])
+            finally:
+                lock.release()
+            return self.reply(200, {"text": text, "mode": mode_name, "cleanup": status})
+
         def dispatch(self):
             try:
                 self.handle_route()
@@ -270,27 +330,26 @@ def create_server(transcribe, token, state, cleanup=clean, port=PORT, owner=None
                 return self.reply(200, {"object": "list", "data": data})
             if method == "GET" and route == "/v1/history":
                 return self.reply(200, history.search(params))
+            if method == "POST" and route == "/v1/history/reprocess":
+                return self.reprocess_history(current_modes)
             if method == "GET" and route == "/v1/corrections":
                 return self.reply(200, history.corrections(params, terms))
             if route == "/v1/glossary":
                 if method == "GET":
-                    return self.reply(200, {"terms": terms, "hints": glossary.read_hints()})
+                    terms, hints = glossary.snapshot()
+                    return self.reply(200, {"terms": terms, "hints": hints})
                 if method == "POST":
-                    if self.headers.get_content_type() != "application/json":
-                        raise ValueError("Send application/json.")
-                    body = self.read_body()
-                    if body is None:
+                    payload = self.read_json_object("Send a JSON object with a term.")
+                    if payload is None:
                         return
-                    try:
-                        payload = json.loads(body)
-                    except (ValueError, UnicodeError):
-                        raise ValueError("Send a JSON object with a term.") from None
-                    if not isinstance(payload, dict):
-                        raise ValueError("Send a JSON object with a term.")
-                    terms, changed = glossary.write(payload.get("term"))
+                    if "heard_as" in payload and not isinstance(payload["heard_as"], str):
+                        raise ValueError("heard_as must be a string.")
+                    terms, changed = glossary.write(payload.get("term"), heard_as=payload.get("heard_as"))
                     return self.reply(200, {"terms": terms, "added": changed})
                 if method == "DELETE":
-                    terms, changed = glossary.write(parameter(params, "term"), remove=True)
+                    terms, changed = glossary.write(
+                        parameter(params, "term"), remove=True, heard_as=parameter(params, "heard_as", None)
+                    )
                     return self.reply(200, {"terms": terms, "removed": changed})
             if method == "POST" and route == "/v1/audio/transcriptions":
                 return self.transcription()
@@ -330,14 +389,7 @@ def create_server(transcribe, token, state, cleanup=clean, port=PORT, owner=None
                     return self.fail(422, str(error))
                 heard = time.monotonic()
                 raw = raw.strip()
-                text, status = raw, "off"
-                if "prompt" in mode and raw:
-                    if cleanup is clean:
-                        text, status = cleanup(raw, glossary.read(), url=LLM_URL, model=LLM_MODEL, prompt=mode["prompt"],
-                                               drift_guard=mode.get("drift_guard", True), hints=glossary.read_hints())
-                    else:
-                        # Keep the original two-argument fake-cleanup seam for callers.
-                        text, status = cleanup(raw, glossary.read())
+                text, status = apply_cleanup(raw, mode)
                 record = {
                     "time": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
                     "device": self.headers.get("X-Hark-Device", "").lower(),

@@ -220,6 +220,32 @@
   .corrections td.pair { overflow-wrap: normal; }
   .corrections .arrow { color: var(--muted); padding: 0 0.3rem; }
   .corrections button { font-size: 0.9rem; min-height: 2rem; padding: 0.25rem 0.6rem; }
+  .edit-dialog {
+    width: min(28rem, calc(100% - 2rem));
+    box-sizing: border-box;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 1rem;
+  }
+  .edit-dialog::backdrop { background: rgb(0 0 0 / 0.5); }
+  .edit-dialog h2 { margin: 0 0 0.75rem; font-size: 1.15rem; }
+  .edit-dialog label { display: grid; gap: 0.25rem; margin-bottom: 0.75rem; }
+  .edit-dialog input, .edit-dialog select { width: 100%; min-width: 0; }
+  .edit-dialog .actions { justify-content: flex-end; }
+  #teach-error:empty { display: none; }
+  #rerun-status:empty { display: none; }
+  #rerun-preview {
+    background: var(--raw-bg);
+    border-radius: 6px;
+    margin: 0.6rem 0;
+    padding: 0.65rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 35vh;
+    overflow: auto;
+  }
   @media (max-width: 480px) {
     .corrections th.when, .corrections td.when { display: none; }
   }
@@ -230,20 +256,23 @@
     margin-bottom: 0.75rem;
   }
   .glossary-form input { flex: 1 1 auto; min-width: 0; }
-  .terms li {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
+  .terms > li {
     padding: 0.4rem 0.65rem;
     background: var(--surface);
     border: 1px solid var(--line);
     border-top-width: 0;
+  }
+  .term-row, .hint-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
     overflow-wrap: anywhere;
   }
-  .terms li:first-child { border-top-width: 1px; border-radius: 8px 8px 0 0; }
-  .terms li:last-child { border-radius: 0 0 8px 8px; }
-  .terms li:only-child { border-radius: 8px; }
+  .hint-row { margin-top: 0.35rem; padding-left: 0.75rem; color: var(--muted); font-size: 0.9rem; }
+  .terms > li:first-child { border-top-width: 1px; border-radius: 8px 8px 0 0; }
+  .terms > li:last-child { border-radius: 0 0 8px 8px; }
+  .terms > li:only-child { border-radius: 8px; }
   .terms button { font-size: 0.9rem; min-height: 2rem; padding: 0.25rem 0.6rem; }
 
   #toast {
@@ -315,6 +344,37 @@
   </section>
 </main>
 <div id="toast" role="status" aria-live="polite"></div>
+<dialog class="edit-dialog" id="teach-correction" aria-labelledby="teach-title">
+  <form id="teach-form">
+    <h2 id="teach-title">Teach this correction</h2>
+    <label>Heard as
+      <input type="text" id="teach-heard" required maxlength="128" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </label>
+    <label>Correct spelling
+      <input type="text" id="teach-term" required maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </label>
+    <p id="teach-error" class="status error" role="alert"></p>
+    <div class="actions">
+      <button id="teach-cancel" type="button">Cancel</button>
+      <button id="teach-save" type="submit" class="primary">Save hint</button>
+    </div>
+  </form>
+</dialog>
+<dialog class="edit-dialog" id="rerun-cleanup" aria-labelledby="rerun-title">
+  <form id="rerun-form">
+    <h2 id="rerun-title">Re-run cleanup</h2>
+    <label>Cleanup mode
+      <select id="rerun-mode" required></select>
+    </label>
+    <p id="rerun-status" class="status" role="status"></p>
+    <p id="rerun-preview" tabindex="0" aria-label="Cleanup preview" hidden></p>
+    <div class="actions">
+      <button id="rerun-close" type="button">Close</button>
+      <button id="rerun-run" type="submit" class="primary">Run cleanup</button>
+      <button id="rerun-copy" type="button" aria-live="polite" hidden>Copy preview</button>
+    </div>
+  </form>
+</dialog>
 
 <template id="entry-template">
   <li class="entry">
@@ -324,6 +384,7 @@
     <div class="actions">
       <button type="button" class="copy">Copy</button>
       <button type="button" class="toggle-raw" aria-expanded="false" hidden>Raw</button>
+      <button type="button" class="rerun">Re-run cleanup</button>
       <button type="button" class="add">Add to glossary</button>
     </div>
   </li>
@@ -452,14 +513,17 @@
     area.style.top = "0";
     area.style.left = "0";
     area.style.opacity = "0";
-    document.body.appendChild(area);
+    const container = document.querySelector("dialog[open]") || document.body;
+    const active = document.activeElement;
+    container.appendChild(area);
     const selection = document.getSelection();
     const saved = selection && selection.rangeCount ? selection.getRangeAt(0) : null;
     area.focus();
     area.select();
     let ok = false;
     try { ok = document.execCommand("copy"); } catch (error) { ok = false; }
-    document.body.removeChild(area);
+    area.remove();
+    active?.focus();
     if (saved && selection) {
       selection.removeAllRanges();
       selection.addRange(saved);
@@ -506,6 +570,97 @@
   const state = { params: null, nextBefore: null, loading: false, seq: 0, count: 0 };
   const knownDevices = new Set(["desktop", "laptop", "phone"]);
   const knownModes = new Set();
+  const rerunDialog = $("rerun-cleanup");
+  const rerunMode = $("rerun-mode");
+  const rerunRun = $("rerun-run");
+  const rerunCopy = $("rerun-copy");
+  const rerunPreview = $("rerun-preview");
+  const rerunStatus = $("rerun-status");
+  let rerunSession = null;
+
+  function resetRerunPreview() {
+    rerunPreview.hidden = true;
+    rerunPreview.textContent = "";
+    rerunCopy.hidden = true;
+    rerunCopy.textContent = "Copy preview";
+    setStatus(rerunStatus, "");
+  }
+
+  function isCurrentRerun(session) {
+    return rerunSession === session && rerunDialog.open;
+  }
+
+  async function openRerun(entry) {
+    const session = { id: entry.id };
+    rerunSession = session;
+    resetRerunPreview();
+    rerunMode.replaceChildren();
+    rerunMode.disabled = rerunRun.disabled = true;
+    setStatus(rerunStatus, "Loading cleanup modes…");
+    rerunDialog.showModal();
+    try {
+      const { data } = await api("/v1/models");
+      if (!isCurrentRerun(session)) return;
+      const available = data.filter((mode) => mode.cleanup);
+      if (!available.length) {
+        setStatus(rerunStatus, "No cleanup modes are available.", true);
+        return;
+      }
+      for (const mode of available) rerunMode.add(new Option(mode.id, mode.id));
+      const preferred = available.find((mode) => mode.id === entry.mode)
+        || available.find((mode) => mode.id === "clean") || available[0];
+      rerunMode.value = preferred.id;
+      rerunMode.disabled = rerunRun.disabled = false;
+      setStatus(rerunStatus, "");
+      rerunMode.focus();
+    } catch (error) {
+      if (isCurrentRerun(session)) setStatus(rerunStatus, error.message, true);
+    }
+  }
+
+  $("rerun-close").addEventListener("click", () => rerunDialog.close());
+  rerunDialog.addEventListener("close", () => {
+    if (rerunDialog.open) return;
+    rerunSession = null;
+    resetRerunPreview();
+  });
+  rerunMode.addEventListener("change", resetRerunPreview);
+  $("rerun-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const session = rerunSession;
+    if (!session || rerunRun.disabled) return;
+    resetRerunPreview();
+    rerunMode.disabled = rerunRun.disabled = true;
+    setStatus(rerunStatus, "Running cleanup…");
+    try {
+      const result = await api("/v1/history/reprocess", {
+        method: "POST", body: { id: session.id, mode: rerunMode.value },
+      });
+      if (!isCurrentRerun(session)) return;
+      rerunPreview.textContent = result.text;
+      rerunPreview.hidden = false;
+      rerunCopy.hidden = false;
+      if (result.cleanup === "ok") {
+        setStatus(rerunStatus, "Preview ready.");
+      } else {
+        setStatus(rerunStatus, result.cleanup === "rejected"
+          ? "Cleanup was rejected. Showing the saved raw text."
+          : "Cleanup failed. Showing the saved raw text.", true);
+      }
+    } catch (error) {
+      if (isCurrentRerun(session)) setStatus(rerunStatus, error.message, true);
+    } finally {
+      if (isCurrentRerun(session)) rerunMode.disabled = rerunRun.disabled = false;
+    }
+  });
+  rerunCopy.addEventListener("click", async () => {
+    const session = rerunSession;
+    const text = rerunPreview.textContent;
+    const ok = await copyText(text);
+    if (isCurrentRerun(session) && rerunPreview.textContent === text) {
+      rerunCopy.textContent = ok ? "Copied" : "Copy failed";
+    }
+  });
 
   function ensureOption(select, set, value) {
     if (!value || set.has(value)) return;
@@ -557,6 +712,9 @@
       flash(copy, ok ? "Copied" : "Copy failed", ok);
       if (!ok) toast("Copy failed: the clipboard is unavailable here.", 4000);
     });
+    const rerun = node.querySelector(".rerun");
+    if (entry.raw && entry.raw.trim()) rerun.addEventListener("click", () => openRerun(entry));
+    else rerun.remove();
     const add = node.querySelector(".add");
     // Keep the user's text selection: a mouse press on the button must not collapse it.
     add.addEventListener("pointerdown", (event) => event.preventDefault());
@@ -680,6 +838,42 @@
   const correctionsBody = $("corrections-body");
   const correctionsStatus = $("corrections-status");
   const correctionsTable = $("corrections");
+  const teachDialog = $("teach-correction");
+  const teachHeard = $("teach-heard");
+  const teachTerm = $("teach-term");
+  const teachError = $("teach-error");
+  const teachCancel = $("teach-cancel");
+  const teachSave = $("teach-save");
+
+  teachCancel.addEventListener("click", () => teachDialog.close());
+  teachDialog.addEventListener("cancel", (event) => {
+    if (teachSave.disabled) event.preventDefault();
+  });
+  $("teach-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (teachSave.disabled) return;
+    const term = teachTerm.value.trim();
+    const heardAs = teachHeard.value.trim();
+    teachError.textContent = "";
+    if (!term || !heardAs) {
+      teachError.textContent = "Enter both the mishearing and the correct spelling.";
+      return;
+    }
+    for (const control of [teachSave, teachCancel, teachHeard, teachTerm]) control.disabled = true;
+    try {
+      const { added } = await api("/v1/glossary", {
+        method: "POST", body: { term, heard_as: heardAs },
+      });
+      dirty.glossary = true;
+      teachDialog.close();
+      toast(added ? "Saved correction hint" : "This correction hint is already saved");
+    } catch (error) {
+      teachError.textContent = error.message;
+    } finally {
+      for (const control of [teachSave, teachCancel, teachHeard, teachTerm]) control.disabled = false;
+      if (teachDialog.open) teachHeard.focus();
+    }
+  });
 
   function renderCorrection(row) {
     const tr = document.createElement("tr");
@@ -703,32 +897,18 @@
     when.title = stamp.title;
     const action = document.createElement("td");
     action.className = "action";
-    if (row.in_glossary) {
-      // The disabled Add button carries the mark itself, so the row stays narrow on a phone.
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = "In glossary";
-      button.disabled = true;
-      button.title = row.final + " is already in the glossary";
-      button.setAttribute("aria-label", "Add " + row.final + " (already in the glossary)");
-      action.appendChild(button);
-    } else {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = "Add";
-      button.setAttribute("aria-label", "Add " + row.final + " to the glossary");
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        try {
-          await addTerm(row.final);
-          await loadCorrections();
-        } catch (error) {
-          button.disabled = false;
-          toast(error.message, 5000);
-        }
-      });
-      action.appendChild(button);
-    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Teach";
+    button.setAttribute("aria-label", "Teach correction: " + row.raw + " to " + row.final);
+    button.addEventListener("click", () => {
+      teachHeard.value = row.raw;
+      teachTerm.value = row.final;
+      teachError.textContent = "";
+      teachDialog.showModal();
+      teachHeard.focus();
+    });
+    action.appendChild(button);
     tr.append(pair, count, when, action);
     return tr;
   }
@@ -758,29 +938,48 @@
   const termInput = $("term");
   const glossaryForm = $("glossary-form");
 
-  function renderTerms(terms) {
+  function removeGlossaryButton(term, heardAs) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Remove";
+    button.setAttribute("aria-label", heardAs === undefined
+      ? "Remove " + term : "Remove mishearing " + heardAs + " for " + term);
+    button.addEventListener("click", async () => {
+      const params = new URLSearchParams({ term });
+      if (heardAs !== undefined) params.set("heard_as", heardAs);
+      button.disabled = true;
+      try {
+        const { removed } = await api("/v1/glossary?" + params, { method: "DELETE" });
+        dirty.corrections = true;
+        await loadGlossary();
+        toast(removed ? "Removed “" + (heardAs ?? term) + "”" : "Already removed");
+      } catch (error) {
+        toast(error.message, 5000);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    return button;
+  }
+
+  function renderTerms(terms, hints) {
     const fragment = document.createDocumentFragment();
     for (const term of terms) {
       const li = document.createElement("li");
-      const span = document.createElement("span");
-      span.textContent = term;
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.textContent = "Remove";
-      remove.setAttribute("aria-label", "Remove " + term);
-      remove.addEventListener("click", async () => {
-        remove.disabled = true;
-        try {
-          const result = await api("/v1/glossary?term=" + encodeURIComponent(term), { method: "DELETE" });
-          dirty.corrections = true;
-          renderTerms(result.terms);
-          toast(result.removed ? "Removed “" + term + "”" : "“" + term + "” was already gone");
-        } catch (error) {
-          remove.disabled = false;
-          toast(error.message, 5000);
-        }
-      });
-      li.append(span, remove);
+      const name = document.createElement("span");
+      name.textContent = term;
+      const row = document.createElement("div");
+      row.className = "term-row";
+      row.append(name, removeGlossaryButton(term));
+      li.appendChild(row);
+      for (const heardAs of Object.hasOwn(hints, term) ? hints[term] : []) {
+        const hint = document.createElement("div");
+        hint.className = "hint-row";
+        const label = document.createElement("span");
+        label.textContent = "Heard as: " + heardAs;
+        hint.append(label, removeGlossaryButton(term, heardAs));
+        li.appendChild(hint);
+      }
       fragment.appendChild(li);
     }
     termsEl.replaceChildren(fragment);
@@ -792,7 +991,7 @@
     setStatus(glossaryStatus, "Loading…");
     try {
       const result = await api("/v1/glossary");
-      renderTerms(result.terms);
+      renderTerms(result.terms, result.hints || {});
       dirty.glossary = false;
     } catch (error) {
       setStatus(glossaryStatus, error.message, true);
@@ -808,10 +1007,9 @@
     const button = glossaryForm.querySelector("button");
     button.disabled = true;
     try {
-      const result = await addTerm(term);
+      await addTerm(term);
       termInput.value = "";
-      renderTerms(result.terms);
-      dirty.glossary = false;
+      await loadGlossary();
     } catch (error) {
       toast(error.message, 5000);
     } finally {

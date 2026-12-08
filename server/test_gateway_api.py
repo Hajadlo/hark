@@ -4,6 +4,7 @@ import concurrent.futures
 import http.client
 import json
 import sqlite3
+import threading
 from urllib.parse import urlencode
 
 import pytest
@@ -73,6 +74,80 @@ def test_mode_prompts_and_drift_guard(tmp_path, monkeypatch):
     path.write_text("broken = [")
     with serving(vg.create_server(lambda _: ("hello", 1, None), TOKEN, tmp_path, port=0)) as base:
         assert [m["id"] for m in api(base, "/v1/models")[1]["data"]] == ["clean", "raw"]
+
+
+def test_history_reprocess_uses_saved_raw_and_current_cleanup_settings(tmp_path, monkeypatch):
+    store = history(tmp_path)
+    entry_id = store.add(record(raw="Ask Yirzhee later.", text="Ask George later."))
+    (tmp_path / "modes.toml").write_text('[note]\nprompt="Tidy this note."\n')
+    (tmp_path / "glossary.txt").write_text("Jiří: Yirzhee\n")
+    headers = dict(BEARER, **{"Content-Type": "application/json"})
+
+    def no_recognition(_):
+        pytest.fail("A preview must use the saved text.")
+
+    with chat_server("Ask Jiří later.") as (url, requests):
+        monkeypatch.setattr(vg, "LLM_URL", url)
+        with serving(vg.create_server(no_recognition, TOKEN, tmp_path, port=0)) as base:
+            original = api(base, "/v1/history")[1]
+            body = json.dumps({"id": entry_id, "mode": "note"}).encode()
+            status, result = api(base, "/v1/history/reprocess", body, headers)
+            assert status == 200 and result == {"text": "Ask Jiří later.", "mode": "note", "cleanup": "ok"}
+            assert requests[0]["messages"][0]["content"].startswith('Tidy this note.')
+            assert '"Yirzhee" -> Jiří' in requests[0]["messages"][0]["content"]
+            assert "<transcript>\nAsk Yirzhee later.\n</transcript>" == requests[0]["messages"][1]["content"]
+            assert api(base, "/v1/history")[1] == original
+
+
+def test_history_reprocess_errors_and_raw_fallback(tmp_path, monkeypatch):
+    store = history(tmp_path)
+    entry_id = store.add(record(raw="maybe tomorrow", text="Maybe tomorrow."))
+    blank_id = store.add(record(raw="", text=""))
+    route = "/v1/history/reprocess"
+    headers = dict(BEARER, **{"Content-Type": "application/json"})
+    with chat_server("I have decided to send the entire report on Wednesday at 7 a.m. Goodbye.") as (url, requests):
+        monkeypatch.setattr(vg, "LLM_URL", url)
+        with serving(vg.create_server(lambda _: pytest.fail("Unexpected recognition"), TOKEN, tmp_path, port=0)) as base:
+            body = json.dumps({"id": entry_id}).encode()
+            assert api(base, route, body, {})[0] == 401
+            assert api(base, route, body, BEARER)[0] == 400
+            assert api(base, route, b"[]", headers)[0] == 400
+            for value in (True, "1", 0, 2**63):
+                assert api(base, route, json.dumps({"id": value}).encode(), headers)[0] == 400
+            for mode in ("raw", "missing", None, []):
+                assert api(base, route, json.dumps({"id": entry_id, "mode": mode}).encode(), headers)[0] == 400
+            assert api(base, route, json.dumps({"id": blank_id}).encode(), headers)[0] == 422
+            assert api(base, route, b'{"id":999}', headers)[0] == 404
+            assert not requests
+            assert api(base, route, body, headers) == (
+                200, {"text": "maybe tomorrow", "mode": "clean", "cleanup": "rejected"},
+            )
+            assert len(requests) == 1
+            assert len(api(base, "/v1/history")[1]["data"]) == 2
+
+
+def test_history_reprocess_does_not_queue_behind_active_inference(tmp_path):
+    entry_id = history(tmp_path).add(record())
+    started = threading.Event()
+    release = threading.Event()
+
+    def cleanup(raw, glossary):
+        started.set()
+        assert release.wait(5)
+        return "Claude Code.", "ok"
+
+    headers = dict(BEARER, **{"Content-Type": "application/json"})
+    body = json.dumps({"id": entry_id}).encode()
+    with serving(vg.create_server(lambda _: pytest.fail("Unexpected recognition"), TOKEN,
+                                  tmp_path, cleanup, port=0)) as base:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            working = pool.submit(api, base, "/v1/history/reprocess", body, headers)
+            try:
+                assert started.wait(5)
+                assert api(base, "/v1/history/reprocess", body, headers)[0] == 503
+            finally:
+                release.set()
+            assert working.result(timeout=5)[0] == 200
 
 
 def test_history_search_paging_filters_and_metadata(tmp_path):

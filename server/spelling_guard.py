@@ -58,3 +58,21 @@ def restore_diacritics(raw, cleaned):
                 repairs.append((target.start(),target.end(),_casing(source,target.group())))
     for start,end,word in sorted(repairs,reverse=True):cleaned=cleaned[:start]+word+cleaned[end:]
     return cleaned
+
+
+def _numbers(text):
+    # A thousands comma is formatting: 1,000 and 1000 are the same number.
+    return [re.sub(r',(?=\d{3}\b)', '', n) for n in re.findall(r'\d+(?:[.,:]\d+)*', text)]
+
+
+def numbers_kept(raw, cleaned):
+    """Every number heard is still in the cleanup, in order (90 must not become 9,000 or 53.5 35.5)."""
+    left = iter(_numbers(cleaned))
+    return all(any(n == m for m in left) for n in _numbers(raw))
+
+
+def terms_kept(raw, cleaned, terms):
+    """Every glossary term heard is still in the cleanup (Grafana must not become Graf)."""
+    raw_cf, cleaned_cf = raw.casefold(), cleaned.casefold()
+    has = lambda term, text: term.casefold() in text and re.search(rf'(?<!\w){re.escape(term.casefold())}(?!\w)', text)
+    return all(has(term, cleaned_cf) for term in terms if has(term, raw_cf))

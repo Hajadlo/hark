@@ -56,23 +56,22 @@ class Modes:
         return name, modes[name]
 
 
+def parse_glossary_line(line):
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    # Hints follow ": " so a plain term may still contain a colon (Re:Zero).
+    term, _, heard = line.partition(": ")
+    return term.strip(), [hint.strip() for hint in heard.split(",") if hint.strip()]
+
+
 def glossary_entries(path):
     """[(term, [heard-as spellings])] from glossary lines `Term` or `Term: heard, heard`."""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return []
-    entries = []
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        # Hints follow ": " so a plain term may still contain a colon (Re:Zero).
-        term, _, heard = line.partition(": ") if ": " in line else (line, "", "")
-        term = term.strip()
-        if term:
-            entries.append((term, [h.strip() for h in heard.split(",") if h.strip()]))
-    return entries
+    return [entry for line in lines if (entry := parse_glossary_line(line)) and entry[0]]
 
 
 def read_glossary(path):
@@ -84,8 +83,8 @@ def read_glossary_hints(path):
     return {term: heard for term, heard in glossary_entries(path) if heard}
 
 
-def line_term(line):
-    return line.partition(": ")[0].strip()
+def glossary_key(text):
+    return unicodedata.normalize("NFC", text).casefold()
 
 
 def validate_term(term):
@@ -99,6 +98,34 @@ def validate_term(term):
     return term
 
 
+def validate_heard_as(value):
+    if not isinstance(value, str):
+        raise ValueError("heard_as must be a string.")
+    if any(unicodedata.category(char) in {"Cc", "Zl", "Zp"} for char in value):
+        raise ValueError("A mishearing must be on one line without control characters.")
+    value = value.strip()
+    if not 1 <= len(value) <= 128 or "," in value:
+        raise ValueError("A mishearing must be 1–128 characters, without commas.")
+    return value
+
+
+def edit_heard_as(term, entries, heard_as, remove):
+    """Return a replacement line, or None when the hint already has the desired state."""
+    hints = {}
+    for _, variants in entries:
+        for variant in variants:
+            hints.setdefault(glossary_key(variant), variant)
+    key = glossary_key(heard_as)
+    if (key in hints) == (not remove):
+        return None
+    if remove:
+        del hints[key]
+    else:
+        hints[key] = heard_as
+    spelling = entries[0][0] if entries else term
+    return spelling + (": " + ", ".join(hints.values()) if hints else "")
+
+
 class Glossary:
     def __init__(self, path):
         self.path = path
@@ -108,26 +135,39 @@ class Glossary:
         with self.lock:
             return read_glossary(self.path)
 
-    def read_hints(self):
+    def snapshot(self):
         with self.lock:
-            return read_glossary_hints(self.path)
+            entries = glossary_entries(self.path)
+            return [term for term, _ in entries], {term: hints for term, hints in entries if hints}
 
-    def write(self, term, remove=False):
+    def write(self, term, remove=False, *, heard_as=None):
         term = validate_term(term)
+        if heard_as is not None:
+            heard_as = validate_heard_as(heard_as)
+        key = glossary_key(term)
         with self.lock:
             try:
                 contents = self.path.read_text(encoding="utf-8")
             except FileNotFoundError:
                 contents = ""
             lines = contents.splitlines(keepends=True)
-            matches = [i for i, line in enumerate(lines)
-                       if not line.lstrip().startswith("#") and line_term(line).casefold() == term.casefold()]
-            changed = bool(matches) if remove else not matches
+            matches = {i: entry for i, line in enumerate(lines)
+                       if (entry := parse_glossary_line(line)) and glossary_key(entry[0]) == key}
+            if heard_as is not None:
+                replacement = edit_heard_as(term, list(matches.values()), heard_as, remove)
+                changed = replacement is not None
+            else:
+                replacement = "" if remove else term
+                changed = bool(matches) if remove else not matches
             if changed:
-                if remove:
+                if matches:
+                    if replacement:
+                        first = next(iter(matches))
+                        lines[first] = replacement + "\n"
+                        del matches[first]
                     contents = "".join(line for i, line in enumerate(lines) if i not in matches)
                 else:
-                    contents += ("\n" if contents and not contents.endswith("\n") else "") + term + "\n"
+                    contents += ("\n" if contents and not contents.endswith("\n") else "") + replacement + "\n"
                 # Same-directory rename makes readers see either complete version.
                 name = None
                 try:
@@ -249,6 +289,11 @@ class History:
     def add(self, record):
         with self.connect() as db:
             return self.insert(db, record)
+
+    def raw_for_entry(self, entry_id):
+        with self.connect() as db:
+            row = db.execute("SELECT raw FROM history WHERE id = ?", (entry_id,)).fetchone()
+        return row["raw"] if row is not None else None
 
     def search(self, params):
         limit = integer(params, "limit", 50, 200)

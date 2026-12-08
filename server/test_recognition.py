@@ -200,3 +200,14 @@ def test_hum_is_weak_evidence_and_quiet_window_is_not_skipped():
     model.run = run
     assert Recognizer(model,'en,cs',lambda **v:v).run(pcm)[0]
     assert sum(sent) == len(pcm)
+
+
+def test_parakeet_decodes_with_the_glossary_as_boosted_vocabulary():
+    parakeet = FakeModel()
+    parakeet.arch, parakeet.supports = 'parakeet', lambda feature: feature == 'vocabulary'
+    Recognizer(parakeet, 'en').run(speech(), vocabulary=['Wolt', 'Tailscale'])
+    assert parakeet.calls[-1]['vocabulary'] == ['Wolt', 'Tailscale']
+    whisper = FakeModel()
+    whisper.supports = lambda feature: True
+    Recognizer(whisper, 'en').run(speech(), vocabulary=['Wolt'])
+    assert 'vocabulary' not in whisper.calls[-1]

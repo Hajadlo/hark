@@ -2,13 +2,14 @@
 import json
 import sys
 from types import SimpleNamespace
+from urllib.parse import urlencode
 
 import voice_gateway as vg
 from gateway_state import read_glossary, read_glossary_hints
 from recognition import Recognizer, english_initial_prompt, glossary_respellings
 from test_gateway_api import BEARER, TOKEN, api, serving
 from test_recognition import FakeModel, speech
-from test_voice_gateway import chat_server
+from test_voice_gateway import AUDIO, chat_server, upload
 
 
 def write(tmp_path, text):
@@ -34,6 +35,53 @@ def test_api_lists_hints_and_delete_removes_a_hinted_line(tmp_path):
         assert api(base, "/v1/glossary?term=Re%3AZero", method="DELETE")[1]["removed"] is True
         assert api(base, "/v1/glossary?term=skald", method="DELETE")[1] == {"terms": ["PR"], "removed": True}
     assert path.read_text() == "PR\n"
+
+
+def test_teach_and_remove_reviewed_correction(tmp_path, monkeypatch):
+    path = write(tmp_path, "# names\nJiří: Yee-ree\n\nPR\n")
+    heard = "Can you call Yirzhee after lunch?"
+    with chat_server("Can you call Jiří after lunch?") as (url, requests):
+        monkeypatch.setattr(vg, "LLM_URL", url)
+        server = vg.create_server(lambda _: (heard, 1, None), TOKEN, tmp_path, port=0, owner="owner@example.com")
+        with serving(server) as base:
+            owner = {"Tailscale-User-Login": "OWNER@EXAMPLE.COM", "X-Hark-Web": "1"}
+            headers = dict(owner, **{"Content-Type": "application/json"})
+
+            def teach(term, mishearing):
+                payload = json.dumps({"term": term, "heard_as": mishearing}).encode()
+                return api(base, "/v1/glossary", payload, headers)
+
+            assert teach("JIŘÍ", "Yirzhee") == (200, {"terms": ["Jiří", "PR"], "added": True})
+            assert teach("Jiří", "yirzhee")[1]["added"] is False
+            assert teach("Žižkov", "Zizkov")[1]["added"] is True
+            assert api(base, "/v1/glossary")[1]["hints"] == {
+                "Jiří": ["Yee-ree", "Yirzhee"], "Žižkov": ["Zizkov"],
+            }
+
+            code, body = upload(base, {"file": AUDIO, "model": "clean"})
+            assert code == 200 and json.loads(body)["text"] == "Can you call Jiří after lunch?"
+            assert '"Yee-ree" or "Yirzhee" -> Jiří' in requests[0]["messages"][0]["content"]
+            code, body = upload(base, {"file": AUDIO, "model": "raw"})
+            assert code == 200 and json.loads(body)["text"] == heard
+            assert len(requests) == 1
+
+            for term, hint in [("Jiří", "Yirzhee"), ("Žižkov", "Zizkov")]:
+                route = "/v1/glossary?" + urlencode({"term": term, "heard_as": hint})
+                assert api(base, route, headers=owner, method="DELETE")[1]["removed"] is True
+                assert api(base, route, headers=owner, method="DELETE")[1]["removed"] is False
+    assert path.read_text() == "# names\nJiří: Yee-ree\n\nPR\nŽižkov\n"
+
+
+def test_invalid_mishearing_leaves_glossary_untouched(tmp_path):
+    path = write(tmp_path, "# names\nJiří: Yee-ree\n")
+    with serving(vg.create_server(lambda _: ("", 0, None), TOKEN, tmp_path, port=0)) as base:
+        headers = dict(BEARER, **{"Content-Type": "application/json"})
+        for value in (None, [], "", "  ", "first, second", "line\nbreak", "a" * 129):
+            payload = json.dumps({"term": "Jiří", "heard_as": value}).encode()
+            assert api(base, "/v1/glossary", payload, headers)[0] == 400
+        assert api(base, "/v1/glossary?term=PR&heard_as=", method="DELETE")[0] == 400
+        assert api(base, "/v1/glossary?term=PR&heard_as=a&heard_as=b", method="DELETE")[0] == 400
+    assert path.read_text() == "# names\nJiří: Yee-ree\n"
 
 
 def test_cleanup_prompt_names_the_mishearings():

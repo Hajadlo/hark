@@ -190,8 +190,8 @@ unloads after 5 idle minutes by default.
 |---|---|
 | `~/.local/lib/hark-server/` | whole `server/` directory: entry point, sibling modules, starter files, `web/index.html` |
 | `~/.config/systemd/user/voice-gateway.service` | unit |
-| `~/.config/voice-gateway.env` | optional `VOICE_GATEWAY_STATE`, `VOICE_GATEWAY_LLM_URL`, `VOICE_GATEWAY_LLM_MODEL`, `VOICE_GATEWAY_ASR_MODEL`, `VOICE_GATEWAY_LANGUAGES`, `VOICE_GATEWAY_PORT`, `VOICE_GATEWAY_OWNER`, `VOICE_GATEWAY_ENGLISH_HINT` (`1`: glossary hint on English decodes, one more Whisper pass) |
-| `~/.local/share/voice-gateway/` (mode 700) | `venv/`, `models/`, `api-token`, `glossary.txt`, `modes.toml`, `history.sqlite3` (plus SQLite WAL/SHM files), optional `history.jsonl.imported` |
+| `~/.config/voice-gateway.env` | optional `VOICE_GATEWAY_STATE`, `VOICE_GATEWAY_LLM_URL`, `VOICE_GATEWAY_LLM_MODEL`, `VOICE_GATEWAY_ASR_MODEL`, `VOICE_GATEWAY_LANGUAGES`, `VOICE_GATEWAY_PORT`, `VOICE_GATEWAY_OWNER`, `VOICE_GATEWAY_ENGLISH_HINT` (`1`: glossary hint on English decodes, one more Whisper pass), `VOICE_GATEWAY_SPEAKER_CONTEXT` (one line about the speaker for the look-alike judge) |
+| `~/.local/share/voice-gateway/` (mode 700) | `venv/`, `models/`, `api-token`, `glossary.txt`, `people.txt`, `term-notes.txt`, `modes.toml`, `history.sqlite3` (plus SQLite WAL/SHM files), optional `history.jsonl.imported` |
 
 Where the program and unit come from depends on the host:
 
@@ -211,6 +211,34 @@ leaving the original for repair.
 
 `glossary.txt` has one term per line, with `#` comments. It is re-read on
 every request. The starter list is `server/glossary.txt`.
+
+`people.txt` is optional: one colleague's full name per line, spelled the way
+your team directory spells it (the author refreshes it weekly from Slack).
+Each transcript then spells a name that sounds like a colleague's that way
+(Loshner -> Lošner, Zurba -> Žurba) before cleanup; common Czech names outside
+it get Czech spelling from `czech_names.py`, so Polish-looking output such as
+Lukasz or Tomasz Prochaska becomes Lukáš and Tomáš Procházka. The file is
+re-read when it changes, without a restart.
+
+A Parakeet model decodes with the glossary terms as boosted vocabulary, so it
+hears Tailscale or Betboom instead of tail scale or Bet Boom; Whisper gets
+them as its prompt instead. Heard-as forms that are not English words (Morg,
+gum dome) are then replaced exactly (`heard_as.py`), before cleanup, because
+the cleanup model applies glossary hints unreliably. A heard-as form that is
+an English word (vault for Wolt, better for bettor) is judged by
+`lookalike.py`: the cleanup model is asked, for that one word in its sentence,
+which of the two was meant, and the term replaces the word only when the
+model gives it at least 40%. It runs only when such a word occurs (about 1 in
+15 dictations) and adds about 0.25 s per word; if the model fails, the word
+stays. Two optional inputs make it work for unfamiliar terms:
+`VOICE_GATEWAY_SPEAKER_CONTEXT`, one line about the speaker (field, employer),
+and `term-notes.txt` in the state directory, `term: short definition` per line
+(`bettor: a person who places bets`), re-read on every dictation. Only the
+asked term's note is shown; a list of all of them makes the model change
+ordinary words too.
+
+After cleanup, a result that changed a number or broke a glossary term is
+rejected and the transcript is pasted as heard.
 
 ## Install
 
